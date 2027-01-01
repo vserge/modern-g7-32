@@ -5,7 +5,8 @@
   линия            dev/v<N>
   эпик             dev/epic/<E-ID>
   задача           dev/task/<подрелиз>.<n>
-  багфикс (§2.3)   fix/<подрелиз>.<n>
+  багфикс (§2.3)   fix/<подрелиз>.<n>; задачи багфикс-подрелиза —
+                   fix/<X.Y.Z>.<b|v><n> (ID <X.Y.Z>.b<n>, §2.3)
 
 Использование (планы по умолчанию — plans/):
   branch.py name <ID> [--fix] [--plans DIR]     # имя ветки без создания
@@ -61,13 +62,17 @@ def git(*args):
 
 
 def branch_name(target, plans_dir, fix=False):
-    """Имя ветки по единице планирования."""
+    """Имя ветки по единице планирования (§2.4)."""
     if pl.EPIC_ID_RE.match(target):
         return f"dev/epic/{target}"
     if pl.PODRELIZ_RE.match(target):  # подрелиз X.y → его линия dev/v<X>
         return f"dev/v{target.split('.')[0]}"
+    tasks = pl.collect_tasks(plans_dir)
+    if pl.BUGFIX_TASK_RE.match(target):  # <X.Y.Z>.b<n> / .v<n> — багфикс (§2.3)
+        if target not in tasks:
+            fail(f"багфикс-задача {target} не найдена в планах")
+        return f"fix/{target}"  # багфикс-задача — fix/<ID> (§2.4)
     if pl.ID_RE.match(target) or pl.EPIC_TASK_RE.match(target):
-        tasks = pl.collect_tasks(plans_dir)
         if target not in tasks:
             fail(f"задача {target} не найдена в планах; создайте её: plan.py add …")
         return f"fix/{target}" if fix else f"dev/task/{target}"

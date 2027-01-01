@@ -107,26 +107,61 @@ def looks_semver(v):
     return bool(SEMVER_RE.match(v))
 
 
-def detect_scheme(plans_dir):
+def repo_root_for(plans_dir):
+    """Корень git-репозитория, содержащего plans_dir, — источник тегов линии.
+    None — plans_dir вне git-репозитория."""
+    p = Path(plans_dir).resolve()
+    for cand in [p, *p.parents]:
+        if (cand / ".git").exists():
+            return cand
+    return None
+
+
+def detect_lines(plans_dir):
+    """Линии в plans_dir (§5, многолинейная раскладка): подкаталоги-версии
+    ``X.Y.Z`` с файлами планов. Плоская раскладка (§5.4, одна линия) → ``[]``."""
+    lines = []
+    for child in sorted(plans_dir.iterdir()):
+        if not child.is_dir() or child.name.startswith("."):
+            continue
+        if child.name in ("convention", "status", "archive"):
+            continue
+        if not pl.PODRELIZ_RE.match(child.name):
+            continue
+        if any(pl.iter_markdown_files(child)):
+            lines.append(child.name)
+    return lines
+
+
+def detect_scheme(plans_dir, line=None):
     """Определение схемы по секциям подрелизов планов и git-тегам.
 
-    Возвращает (scheme, evidence): scheme — semver/calver/mixed/unknown.
+    ``line`` — линия (§5, многолинейная раскладка): секции подрелизов и
+    git-теги — только этой линии, теги берутся из репозитория планов
+    (ранее — из CWD-репозитория: регрессия 4.6.1.b2). Возвращает
+    (scheme, evidence): scheme — semver/calver/mixed/unknown.
     CalVer-признак: версии вида YY.0M[.MICRO]/YYYY.0M…, согласованные с
     календарём (год ≤ текущий+1, месяц 1–12). Остальное числовое — SemVer
     (или EvoVer — различить можно только владельцем, §15.6).
     """
+    root = plans_dir if line is None else plans_dir / line
     versions = []
-    for path in pl.iter_markdown_files(plans_dir):
+    for path in pl.iter_markdown_files(root):
         for _, pid, _ in pl.parse_podreliz_headings(path.read_text(encoding="utf-8")):
             versions.append(pid)
+    git_root = repo_root_for(plans_dir)
     try:
         r = subprocess.run(
             ["git", "tag", "-l", "--sort=-creatordate"],
-            capture_output=True, text=True, check=False,
+            capture_output=True, text=True, check=False, cwd=git_root,
         )
         if r.returncode == 0:
+            major = line.split(".")[0] if line else None
             for tag in r.stdout.split():
-                versions.append(tag.lstrip("v"))
+                v = tag.lstrip("v")
+                if major and v.split(".")[0] != major:
+                    continue
+                versions.append(v)
     except FileNotFoundError:
         pass
     versions = [v for v in versions if re.match(r"^\d+(\.\d+){1,3}$", v)]
@@ -242,13 +277,10 @@ def next_bugfix_version(base, scheme, odd_patch=True):
 # --- Сбор открытых задач -----------------------------------------------------
 
 def task_sort_key(task_id):
-    m = re.match(r"^E(\d+)\.(\d+)$", task_id, re.IGNORECASE)
-    if m:
-        return ("E", int(m.group(1)), int(m.group(2)))
-    try:
-        return ("N", *[int(x) for x in task_id.split(".")])
-    except ValueError:
-        return ("N", task_id)
+    """Канонический порядок ID (см. ``plan_lib.task_sort_key``): эпики
+    ``E<n>.<k>`` первыми, затем числовые и легаси-ID; нечисловые сегменты
+    (§2.3/§9.6: ``2.7.3.b1``) не роняют сортировку."""
+    return pl.task_sort_key(task_id)
 
 
 def cell(task, keyword, default="—"):
@@ -261,7 +293,7 @@ def cell(task, keyword, default="—"):
 def collect_open(tasks):
     open_map = {}
     for task_id, task in tasks.items():
-        status_cell = cell(task, "статус", "")
+        status_cell = pl.status_of(task) or ""
         if pl.STATUS_DONE in status_cell:
             continue
         name = cell(task, "задач")
@@ -323,15 +355,54 @@ def build_train(open_map, cadence, anchor, slots, capacity):
     return releases, sorted(pending, key=task_sort_key), dates
 
 
+def split_predefined(open_map):
+    """Разделение открытых задач: с предопределённым подрелизом (секции
+    ``X.Y.Z`` в patch-plan линии, §15.2) и без него (задачи эпик-планов и
+    новые — podreliz None, §6.1/§9.6)."""
+    planned, free = {}, []
+    for tid, t in open_map.items():
+        p = t["podreliz"]
+        if p and re.match(r"^\d+\.\d+(\.\d+)?$", p):
+            planned.setdefault(p, []).append(tid)
+        else:
+            free.append(tid)
+    return planned, sorted(free, key=task_sort_key)
+
+
+def build_train_predefined(open_map, planned, free, cadence, anchor, capacity):
+    """Поезд по предопределённым подрелизам линии (§15.1/§15.2): состав слота
+    зафиксирован в patch-plan — версии **не генерируются**; даты слотов — по
+    такте от якоря. Задачи без подрелиза — вне слотов (перенос: plan.py
+    transfer)."""
+    pods = sorted(planned, key=version_key)
+    dates = [anchor]
+    for _ in pods[1:]:
+        dates.append(next_slot_date(dates[-1], cadence))
+    releases = []
+    for i, pod in enumerate(pods):
+        ids = sorted(planned[pod], key=task_sort_key)
+        releases.append({
+            "slot": i + 1,
+            "date": dates[i].isoformat(),
+            "version": pod,
+            "tasks": ids,
+            "over_capacity": len(ids) > capacity,
+        })
+    return releases, free
+
+
 # --- Вывод -------------------------------------------------------------------
 
 def train_markdown(releases, tail, open_map, cadence, anchor, capacity,
-                   scheme, versions):
+                   scheme, versions, line=None, predefined=False):
     lines = [
-        f"# План релизов (§15.1) — каденция: {cadence} · схема версионирования: {scheme}",
+        f"# План релизов (§15.1) — каденция: {cadence} · схема версионирования: {scheme}"
+        + (f" · линия: {line}" if line else ""),
         "",
         f"Якорь: {anchor.isoformat()} · слотов: {len(releases)} · "
-        f"ёмкость слота: {capacity} · открытых задач: {len(open_map)}",
+        f"ёмкость слота: {capacity} · открытых задач: {len(open_map)}"
+        + (" · подрелизы слотов предопределены patch-plan линии (§15.2)"
+           if predefined else ""),
         "",
         "| Слот | Дата | Версия | Задач | ID задач |",
         "|---|---|---|---|---|",
@@ -340,14 +411,21 @@ def train_markdown(releases, tail, open_map, cadence, anchor, capacity,
         ids = ", ".join(r["tasks"]) if r["tasks"] else "—"
         lines.append(f"| R{r['slot']} | {r['date']} | {r['version']} | {len(r['tasks'])} | {ids} |")
     if tail:
+        reason = ("нет подрелиза — перенести в подрелиз линии: "
+                  "plan.py transfer <ID> <X.Y.Z>" if predefined else
+                  "цикл зависимостей или переполнен горизонт "
+                  f"{len(releases)} слотов")
         lines += ["", "### Вне слотов", ""]
         for tid in tail:
-            lines.append(f"- ⚠ {tid} — не распределено (цикл зависимостей или "
-                         f"переполнен горизонт {len(releases)} слотов)")
+            lines.append(f"- ⚠ {tid} — {reason}")
     lines += ["", "## Состав слотов", ""]
     for r in releases:
         lines.append(f"### Слот R{r['slot']} — {r['date']} — версия {r['version']}")
         lines.append("")
+        if r.get("over_capacity"):
+            lines.append(f"⚠ задач {len(r['tasks'])} > ёмкости слота {capacity} "
+                         f"(§15.1) — состав фиксирует владелец линии.")
+            lines.append("")
         if not r["tasks"]:
             lines.append("_пусто — подтянет задачи из следующих подрелизов (§15.1)_")
             lines.append("")
@@ -359,10 +437,44 @@ def train_markdown(releases, tail, open_map, cadence, anchor, capacity,
             deps = ", ".join(t["deps"]) if t["deps"] else "—"
             lines.append(f"| {tid} | {t['name']} | {t['status']} | {t['podreliz']} | {deps} |")
         lines.append("")
-    lines.append("Перед фиксацией состава слота — дата фиксации (§15.2): "
-                 "перенести подтверждённые задачи в `patch-plan.md` подрелиза "
-                 "(`plan.py add`/`transfer`), новые — только в следующий слот. "
-                 "Версия слота — по схеме версионирования §15.6.")
+    if predefined:
+        lines.append("Состав слотов — предопределённые подрелизы линии (§15.2): "
+                     "новые задачи в них не добавляются; задачи без подрелиза — "
+                     "перенести (`plan.py transfer`) или в следующий слот по такте.")
+    else:
+        lines.append("Перед фиксацией состава слота — дата фиксации (§15.2): "
+                     "перенести подтверждённые задачи в `patch-plan.md` подрелиза "
+                     "(`plan.py add`/`transfer`), новые — только в следующий слот. "
+                     "Версия слота — по схеме версионирования §15.6.")
+    return "\n".join(lines) + "\n"
+
+
+def bugfix_markdown(base, target_version, items, anchor):
+    """Отчёт режима `--bugfix X.Y.Z` (§2.3, ADR-0034): версия багфикс-релиза,
+    собранные багфикс-задачи и напоминание о выкате вне такты §15.1."""
+    lines = [
+        f"# Багфикс-релиз (§2.3, ADR-0034) — база {base} → версия {target_version}",
+        "",
+        f"Якорь: {anchor.isoformat()} · багфикс-задач: {len(items)}",
+        "",
+    ]
+    if items:
+        lines += [
+            "| ID | Задача | Статус | Подрелиз |",
+            "|---|---|---|---|",
+        ]
+        for tid in sorted(items, key=task_sort_key):
+            t = items[tid]
+            lines.append(f"| {tid} | {t['name']} | {t['status']} | {t['podreliz']} |")
+    else:
+        lines.append("_Багфикс-задачи не найдены (ID-серия `<X.Y.Z>.<b|v><n>` "
+                     "или «багфикс» в формулировке, открытые — §2.3)._")
+    lines += [
+        "",
+        "Выкат багфикс-релиза — **вне такты** §15.1: по активации резерва. "
+        "Изоляция — ветка `fix/<X.Y.Z>` от тега (§2.4), слияние в линию, "
+        "тег `v<версия>`.",
+    ]
     return "\n".join(lines) + "\n"
 
 
@@ -422,6 +534,9 @@ def main(argv=None):
                         help="определить схему версионирования по истории (планы + git-теги)")
     parser.add_argument("--switch", metavar="SCHEME", default=None,
                         help="миграционный план смены схемы (§15.6): semver|calver|evover")
+    parser.add_argument("--line", metavar="ЛИНИЯ", default=None,
+                        help="линия §5 (многолинейная раскладка, напр. 3.0.0): "
+                             "задачи/подрелизы/версии слотов — только этой линии")
     parser.add_argument("--json", action="store_true",
                         help="машинночитаемый вывод для агентов и CI")
     args = parser.parse_args(argv)
@@ -434,9 +549,28 @@ def main(argv=None):
     if not plans_dir.exists():
         print(f"Ошибка: каталог планов не найден: {plans_dir}", file=sys.stderr)
         return 2
-    tasks = pl.collect_tasks(plans_dir)
 
-    detected, evidence = detect_scheme(plans_dir)
+    # --- линия (§5, многолинейная раскладка) ---
+    lines = detect_lines(plans_dir)
+    line = None
+    if args.line:
+        if not lines:
+            print("Ошибка: плоская раскладка (§5.4, одна линия) — "
+                  "--line не применяется", file=sys.stderr)
+            return 2
+        if args.line not in lines:
+            print(f"Ошибка: линия {args.line} не найдена. Линии: {', '.join(lines)}",
+                  file=sys.stderr)
+            return 2
+        line = args.line
+    elif lines:
+        print("Ошибка: многолинейная раскладка §5 — укажите линию: --line "
+              + " | ".join(lines), file=sys.stderr)
+        return 2
+
+    tasks = pl.collect_tasks(plans_dir / line if line else plans_dir)
+
+    detected, evidence = detect_scheme(plans_dir, line=line)
     base_semver = max(evidence.get("versions", []), key=version_key,
                       default="0.1.0")
 
@@ -502,6 +636,7 @@ def main(argv=None):
             print(json.dumps({
                 "mode": "bugfix", "scheme": scheme, "base": args.bugfix,
                 "target_version": target_version, "anchor": anchor.isoformat(),
+                "line": line,
                 "tasks": [
                     {"id": tid, "name": t["name"], "status": t["status"],
                      "podreliz": t["podreliz"]}
@@ -522,17 +657,25 @@ def main(argv=None):
         scheme = "semver"
 
     open_map = collect_open(tasks)
-    releases, tail, dates = build_train(open_map, args.cadence, anchor,
-                                        args.releases, args.capacity)
-    versions = slot_versions(scheme, dates, base_semver, args.cadence)
-    for r, v in zip(releases, versions):
-        r["version"] = v
+    planned, free = split_predefined(open_map)
+    predefined = bool(planned)
+    if predefined:
+        releases, tail = build_train_predefined(open_map, planned, free,
+                                                args.cadence, anchor, args.capacity)
+        versions = [r["version"] for r in releases]
+    else:
+        releases, tail, dates = build_train(open_map, args.cadence, anchor,
+                                            args.releases, args.capacity)
+        versions = slot_versions(scheme, dates, base_semver, args.cadence)
+        for r, v in zip(releases, versions):
+            r["version"] = v
 
     if args.json:
         print(json.dumps({
             "mode": "train", "cadence": args.cadence, "anchor": anchor.isoformat(),
             "capacity": args.capacity, "scheme": scheme,
             "versions": versions, "open_tasks": len(open_map),
+            "line": line, "predefined": predefined,
             "releases": [
                 {"slot": r["slot"], "date": r["date"], "version": r["version"],
                  "tasks": r["tasks"]}
@@ -543,7 +686,8 @@ def main(argv=None):
     else:
         sys.stdout.write(train_markdown(releases, tail, open_map,
                                         args.cadence, anchor, args.capacity,
-                                        scheme, versions))
+                                        scheme, versions,
+                                        line=line, predefined=predefined))
     return 0
 
 

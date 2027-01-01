@@ -50,22 +50,34 @@ sc_sync.py plans issues --create --sync-status --link-milestone --json
 
 ```bash
 sc_sync.py plans milestone 1.2.0 --deadline 2027-01-12
+sc_sync.py plans milestones --create --sync-state --link   # массовая сверка
 sc_sync.py plans issues --create --sync-status --link-milestone
 ```
 
 Веха = подрелиз линии (§15.1/§15.2): имя «Релиз v1.2.0», slug `v1-2-0`,
 дедлайн — дата выпуска слота релизного поезда (SKILL `release-train`,
-Step 2). Задачи подрелиза привязываются к вехе (`issue edit --milestone`).
+Step 2). Задачи подрелиза привязываются к вехе (`issue edit --milestone`) —
+**все** задачи подрелиза (учёт по списку в карте, не по флагу).
+
+Массовая команда `milestones` идёт от планов: `--create` — отсутствующие вехи
+по подрелизам планов (дедлайн — «чистая» дата roadmap), `--sync-state` —
+статусы по выпускам (выпущен → `closed`, иначе `open`), `--link` — привязка
+всех задач подрелиза к вехе.
 
 ## Step 3 — релиз портала (после release-ship)
 
 ```bash
 release_ship.py plans 1.2.0 --ship --tag          # контроль + тег v1.2.0 (SKILL release-ship)
 sc_sync.py plans release 1.2.0 --notes plans/status/v1.2.0-release-notes.md
+sc_sync.py plans releases                         # достройка зеркала релизов
 ```
 
 Создаёт SourceCraft release по тегу `v1.2.0` (release notes из файла;
 `--draft` — черновик) и записывает в карту. Без тега — отказ с подсказкой.
+Массовая команда `releases` идемпотентно достраивает зеркало по планам:
+выпущенный подрелиз без релиза портала → создать (notes —
+`plans/status/X.Y.Z-release-notes.md` при наличии); без тега — проблема
+(release-ship неполон); релиз портала без записи в карте — заносится в карту.
 
 ## Step 4 — целостность зеркала
 
@@ -74,7 +86,9 @@ sc_sync.py plans check                            # код 0 — согласо�
 ```
 
 Отчёт: задачи без issues, issues-сироты (задача переименована/удалена),
-вехи с закрытыми задачами.
+вехи с закрытыми задачами, а также расхождения вех и релизов с планами:
+выпущенный подрелиз без релиза/вехи в зеркале, открытая веха выпущенного
+подрелиза, непривязанные задачи подрелиза, релиз в карте без выпуска в планах.
 
 ## Правила (не нарушать)
 

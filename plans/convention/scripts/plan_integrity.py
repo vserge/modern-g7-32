@@ -48,27 +48,14 @@ def deps_of(cell: str):
 
 
 def load_exclusions(target: Path, override: str | None):
-    """Реестр исключений план-гейта (§11.4).
+    """Реестр исключений план-гейта (§11.4) — план_lib.exclusion_patterns.
 
     По умолчанию — `<target>/convention/exclusions.json`; `--exclusions FILE`
-    переопределяет. Формат: {"exclusions": [{"pattern": …, "reason": …}]}
-    (или просто массив строк/объектов). Возвращает (паттерны, источник, ошибка).
+    переопределяет. Возвращает (паттерны, источник, ошибка).
     """
-    candidate = Path(override) if override else target / "convention" / "exclusions.json"
-    if not candidate.is_file():
-        return [], None, None
-    try:
-        data = json.loads(candidate.read_text(encoding="utf-8"))
-    except (OSError, ValueError) as exc:
-        return [], str(candidate), f"реестр не разобран ({exc}) — исключения не применяются"
-    items = data.get("exclusions", data) if isinstance(data, dict) else data
-    patterns = []
-    for item in items or []:
-        if isinstance(item, str):
-            patterns.append(item)
-        elif isinstance(item, dict) and item.get("pattern"):
-            patterns.append(str(item["pattern"]))
-    return patterns, str(candidate), None
+    source = Path(override) if override else target / "convention" / "exclusions.json"
+    patterns, error = pl.exclusion_patterns(target, override)
+    return patterns, str(source), error
 
 
 def is_excluded(rel_posix: str, patterns):

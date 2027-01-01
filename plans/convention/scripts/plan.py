@@ -316,6 +316,10 @@ def cmd_transfer(args):
     rewrite_task(task)
 
     # Новая строка в целевом подрелизе наследует название, статус и зависимости.
+    # Внимание: rewrite_task уже изменил файл — target_lines (загружен до
+    # rewrite) устарел; перезагрузка, иначе append_row затирает метку ⏳
+    # при переносе внутри одного файла (4.6.3.b2).
+    target_lines = load_lines(target_path)
     name_idx = pl.column_index(task["header"], "задач")
     name = task["cells"][name_idx].strip() if name_idx is not None else "—"
     dep_idx = pl.column_index(task["header"], "зависит")
@@ -359,17 +363,10 @@ def cmd_transfer(args):
 
 
 def task_sort_key(task_id):
-    """Сортировка: легаси-ID по номерам, затем задачи эпиков E<n>.<k>.
-
-    Легаси-ID с нечисловыми сегментами (§5.7: `etap-5.b1`) не роняют сортировку.
-    """
-    m = re.match(r"^E(\d+)\.(\d+)$", task_id, re.IGNORECASE)
-    if m:
-        return ("E", int(m.group(1)), int(m.group(2)))
-    try:
-        return ("N", *[int(x) for x in task_id.split(".")])
-    except ValueError:
-        return ("N", task_id)
+    """Сортировка: задачи эпиков ``E<n>.<k>`` первыми, затем числовые и
+    легаси-ID. Легаси-ID с нечисловыми сегментами (§5.7: `etap-5.b1`) не
+    роняют сортировку — см. ``plan_lib.task_sort_key``."""
+    return pl.task_sort_key(task_id)
 
 
 def cmd_show(args):

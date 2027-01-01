@@ -85,8 +85,10 @@ if [[ -d plans ]]; then
     [[ -z "$PODRELIZES" && -f plans/patch-plan.md ]] && FLAT_LAYOUT=1
     if [[ -f plans/README.md ]] \
        && grep -q "Конвенция ведения планов" plans/README.md 2>/dev/null; then
-      CONV_VERSION="$(grep -o 'Версия конвенции:\*\* *[0-9][0-9.]*' plans/README.md \
-        | head -1 | grep -o '[0-9][0-9.]*$')"
+      # Реплики-README со ссылкой на конвенцию могут не иметь строки
+      # «Версия конвенции:** X.Y» (ссылка-заголовок) — это не ошибка (#pipefail).
+      CONV_VERSION="$( (grep -o 'Версия конвенции:\*\* *[0-9][0-9.]*' plans/README.md \
+        | head -1 | grep -o '[0-9][0-9.]*$') || true )"
     fi
   else
     PLANS_STATE="empty"

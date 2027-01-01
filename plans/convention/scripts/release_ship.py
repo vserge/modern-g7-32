@@ -2,8 +2,9 @@
 """Выпуск подрелиза и контроль его целостности (§15.2, §9.4 DoD, §7.1).
 
 Проверки (`--check`, по умолчанию) — «правило трёх ссылок» и согласованность:
-  REL-OPEN-TASKS     — в подрелизе есть незакрытые задачи (🔎/📋/🚧; ⏳ — тоже
-                       блокер: DoD §9.4 — «все задачи ✅/❌/↪»);
+  REL-OPEN-TASKS     — в подрелизе есть незакрытые задачи (🔎/📋/🚧; ⏳-хвост
+                       без ↪ — блокер; «⏳ ↪ ID» — запись о переносе §9.6,
+                       закрыта: DoD §9.4 — «все задачи ✅/❌/↪») (4.7.0.8);
   REL-REPORT-MISSING — для ✅-задачи нет отчёта в status/ (файл или текст с ID);
   REL-COMMIT-MISSING — для ✅-задачи нет коммита с ID (git log --grep);
   REL-CHANGELOG      — в CHANGELOG репозитория нет раздела версии;
@@ -154,10 +155,12 @@ def run_checks(plans_dir, repo_root, podreliz, section, tasks, scheme, prev_vers
         status_idx = pl.column_index(t["header"], "статус")
         status = t["cells"][status_idx].strip() if status_idx is not None else ""
         bad = [m for m in BLOCKING if m in status]
-        if bad:
+        if bad and pl.TRANSFER_MARK not in status:
             loc = f"{t['path'].name}:{t['line']}"
             findings.append(("REL-OPEN-TASKS", loc,
                              f"{tid} не закрыта (статус «{status}»)"))
+        elif bad:
+            pass  # «⏳ ↪ ID» — запись о переносе (§9.6), работа ушла с преемником (4.7.0.8)
         elif pl.STATUS_DONE in status:
             info.setdefault("done", []).append(tid)
             rep = report_exists(plans_dir, repo_root, tid)
@@ -247,13 +250,8 @@ def plans_dir_name(plans_dir):
 
 
 def task_sort_key(task_id):
-    m = re.match(r"^E(\d+)\.(\d+)$", task_id, re.IGNORECASE)
-    if m:
-        return ("E", int(m.group(1)), int(m.group(2)))
-    try:
-        return ("N", *[int(x) for x in task_id.split(".")])
-    except ValueError:
-        return ("N", task_id)
+    """Канонический порядок ID (см. ``plan_lib.task_sort_key``)."""
+    return pl.task_sort_key(task_id)
 
 
 def main(argv=None):

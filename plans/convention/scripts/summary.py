@@ -98,14 +98,7 @@ def lead_time_rows(tasks):
     rows = []
     today = date.today().isoformat()
     for task_id, task in tasks.items():
-        m = re.match(r"^E(\d+)\.(\d+)$", task_id, re.IGNORECASE)
-        if m:
-            key = (1, int(m.group(1)), int(m.group(2)))
-        else:
-            try:
-                key = (0, *[int(x) for x in task_id.split(".")])
-            except ValueError:
-                key = (2, task_id)
+        key = pl.task_sort_key(task_id)
         branch = branch_for_task(task_id)
         if not branch:
             start = grep_start(task_id)
@@ -173,7 +166,10 @@ def status_counts(tasks, podreliz=None):
             continue
         status_idx = pl.column_index(task["header"], "статус")
         cell = task["cells"][status_idx] if status_idx is not None else ""
-        counts[pl.status_primary(cell) or "—"] += 1
+        # статусы вне pl.STATUSES (🔶/❌ §3.1, «—») не роняют сводку —
+        # учитываются в «Задач» и «Готово %», колонки — по основным статусам
+        key = pl.status_primary(cell) or "—"
+        counts[key] = counts.get(key, 0) + 1
         total += 1
     return counts, total
 
@@ -200,8 +196,8 @@ def build_summary(plans_dir, stale_days, wip_limit):
     # Подрелизы
     # Подрелизы: секция размещения (v4.0) или префикс ID (легаси).
     podrelizes = sorted({task_podreliz(tasks[tid], tid) for tid in tasks},
-                        key=lambda p: [int(x) for x in p.split(".")])
-    lines += ["## Подрелизы", "", "| Подрелиз | Задач | ✅ | 🚧 | ⏳ | 🔎 | Готово |", "|---|---|---|---|---|---|---|"]
+                        key=lambda p: [pl.seg_key(x) for x in p.split(".")])
+    lines += ["## Подрелизы", "", "| Подрелиз | Задач | ✅ | 🚧 | ⏳ | 🔎 | 📋 | Готово |", "|---|---|---|---|---|---|---|---|"]
     total_tasks = transferred = 0
     for podreliz in podrelizes:
         counts, total = status_counts(tasks, podreliz)
@@ -211,7 +207,8 @@ def build_summary(plans_dir, stale_days, wip_limit):
         pct = f"{round(100 * done / total)}%" if total else "—"
         lines.append(
             f"| {podreliz} | {total} | {counts[pl.STATUS_DONE]} | {counts[pl.STATUS_IN_PROGRESS]} "
-            f"| {counts[pl.STATUS_TRANSFERRED]} | {counts[pl.STATUS_OPEN_QUESTION]} | {pct} |"
+            f"| {counts[pl.STATUS_TRANSFERRED]} | {counts[pl.STATUS_OPEN_QUESTION]} "
+            f"| {counts[pl.STATUS_PLANNED]} | {pct} |"
         )
     tail_share = f"{round(100 * transferred / total_tasks)}%" if total_tasks else "—"
     lines += ["", f"Задач всего: {total_tasks}; доля ⏳-хвостов (переносов): {tail_share}."]

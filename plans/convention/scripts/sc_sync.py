@@ -11,7 +11,9 @@
   sc_sync.py detect                                 # окружение: auth, -R, карта
   sc_sync.py issues --create [--sync-status] [--link-milestone]
   sc_sync.py milestone <X.Y.Z> [--deadline ГГГГ-ММ-ДД]
+  sc_sync.py milestones [--create] [--sync-state] [--link]     # массовая сверка
   sc_sync.py release <X.Y.Z> [--notes FILE] [--draft]
+  sc_sync.py releases [--draft]                     # достройка релизов по тегам
   sc_sync.py check
 
 Репозиторий `-R` определяется из git-remote `origin`
@@ -33,6 +35,9 @@ import plan_lib as pl
 MAP_NAME = "sc-map.json"
 DEFAULT_STATUS = "open"
 STATUS_MAP = {"✅": "closed", "🚧": "inProgress"}
+# Ведущий статус в ячейке «Задача» (2-колоночные таблицы, §14) — uims-portal #453
+LEADING_STATUS_RE = re.compile(
+    r"^\s*(" + "|".join(re.escape(s) for s in pl.STATUSES) + r")")
 
 
 # --- git/окружение -----------------------------------------------------------
@@ -105,24 +110,100 @@ def task_name(task):
 
 
 def task_sort_key(task_id):
-    m = re.match(r"^E(\d+)\.(\d+)$", task_id, re.IGNORECASE)
-    if m:
-        return ("E", int(m.group(1)), int(m.group(2)))
-    try:
-        return ("N", *[int(x) for x in task_id.split(".")])
-    except ValueError:
-        return ("N", task_id)
+    """Канонический порядок ID (см. ``plan_lib.task_sort_key``)."""
+    return pl.task_sort_key(task_id)
 
 
 def task_status(task):
     idx = pl.column_index(task["header"], "статус")
     cell = task["cells"][idx].strip() if idx is not None else ""
-    return pl.status_primary(cell) or "—"
+    status = pl.status_primary(cell)
+    if status:
+        return status
+    # 2-колоночные таблицы (§14, «| ID | Задача |», uims-portal #453): колонки
+    # «Статус» нет — ведущий эмодзи статуса стоит в колонке «Задача»; без
+    # fallbacka --sync-status возвращает «—» и ✅-задачи не закрываются.
+    # Эмодзи распознаётся только в начале ячейки — упоминание статуса внутри
+    # названия («приём 📋 …») статусом не считается.
+    name_idx = pl.column_index(task["header"], "задач")
+    if name_idx is not None:
+        m = LEADING_STATUS_RE.match(task["cells"][name_idx])
+        if m:
+            return m.group(1)
+    return "—"
 
 
 def issue_url(repo, slug):
     host = "https://sourcecraft.dev"
     return f"{host}/{repo}/issue/{slug}"
+
+
+# --- Подрелизы из планов (источник истины) ------------------------------------
+
+DATE_RE = re.compile(r"\d{4}-\d{2}-\d{2}")
+ROADMAP_ROW_RE = re.compile(r"^\s*\|\s*(\d+(?:\.\d+){1,2})\s*\|")
+
+
+def plans_subreleases(plans_dir):
+    """Подрелизы планов: выпуски и дедлайны (patch-plan «Выпуск:», roadmap),
+    задачи — по секциям размещения (§5).
+
+    → {ver: {"released": "ГГГГ-ММ-ДД"|None, "deadline": str, "tasks": [ID]}}
+      в каноническом порядке версий (plan_lib.seg_key)."""
+    from summary import task_podreliz  # функции summary импорт-безопасны
+
+    subs = {}
+
+    def entry(ver):
+        return subs.setdefault(ver, {"released": None, "deadline": "", "tasks": []})
+
+    # patch-plan: заголовки секций «## Подрелиз X.Y.Z …» + «- Выпуск: …»
+    pp = Path(plans_dir) / "patch-plan.md"
+    if pp.is_file():
+        current = None
+        for line in pp.read_text(encoding="utf-8").splitlines():
+            s = line.strip()
+            if s.startswith("#"):
+                h = pl.PODRELIZ_HEADING_RE.match(s)
+                current = entry(h.group(2)) if h else None
+                continue
+            if current is not None and current["released"] is None \
+                    and s.startswith("- Выпуск"):
+                # дата должна идти сразу за «Выпуск:» — «— (запланирован: …)»
+                # выпуском не является
+                m = re.search(r"Выпуск:\s*(\d{4}-\d{2}-\d{2})", s)
+                if m:
+                    current["released"] = m.group(1)
+    # roadmap: колонка «План» — дедлайн (только «чистая» дата ГГГГ-ММ-ДД),
+    # колонка «Выпуск» — дата выпуска строки «… (тег vX.Y.Z)»
+    rm = Path(plans_dir) / "roadmap.md"
+    if rm.is_file():
+        for line in rm.read_text(encoding="utf-8").splitlines():
+            row = ROADMAP_ROW_RE.match(line)
+            if not row:
+                continue
+            cells = [c.strip() for c in line.strip().strip("|").split("|")]
+            e = entry(row.group(1))
+            if len(cells) >= 3 and re.match(r"^\d{4}-\d{2}-\d{2}$", cells[2]) \
+                    and not e["deadline"]:
+                e["deadline"] = cells[2]
+            if len(cells) >= 4 and f"тег v{row.group(1)}" in cells[3] \
+                    and e["released"] is None:
+                m = DATE_RE.search(cells[3])
+                if m:
+                    e["released"] = m.group(0)
+    # задачи по секциям размещения (§5)
+    tasks = pl.collect_tasks(plans_dir)
+    for tid, task in tasks.items():
+        ver = task_podreliz(task, tid)
+        if ver in subs:
+            subs[ver]["tasks"].append(tid)
+    return {v: subs[v] for v in
+            sorted(subs, key=lambda x: [pl.seg_key(s) for s in x.split(".")])}
+
+
+def sorted_versions(versions):
+    return sorted(versions, key=lambda v: [pl.seg_key(s) for s in v.split(".")])
 
 
 # --- Команды -----------------------------------------------------------------
@@ -163,6 +244,9 @@ def cmd_issues(args):
         t = open_map[tid]
         entry = data["tasks"].get(tid)
         issue_slug = (entry or {}).get("issue")
+        # ⏳-запись о переносе (§9.6) — зеркало следует за преемником (4.6.3.b2)
+        if t["status"] == pl.STATUS_TRANSFERRED and entry is None:
+            continue
 
         # 1. Создание отсутствующих issues
         if entry is None:
@@ -241,15 +325,16 @@ def cmd_issues(args):
                 else:
                     print(f"Ошибка смены статуса issue {issue_slug}: {err}", file=sys.stderr)
 
-        # 3. Привязка к вехе подрелиза
+        # 3. Привязка к вехе подрелиза — каждой задачи (учёт по списку
+        #    ms["tasks"], а не по флагу «linked»: раньше после первой задачи
+        #    флаг блокировал привязку остальных задач подрелиза)
         if args.link_milestone and issue_slug:
             ms = data["milestones"].get(t["podreliz"])
-            if ms and ms.get("slug") and ms.get("linked") is not True:
+            if ms and ms.get("slug") and tid not in ms.get("tasks", []):
                 ok_m, err = src_ok(["issue", "edit", issue_slug, "-R", slug,
                                     "--milestone", ms["slug"], "--silent"], args.plans)
                 if ok_m:
                     ms.setdefault("tasks", []).append(tid)
-                    ms["linked"] = ms.get("linked", True)
                     rows[-1] = rows[-1][:4] + (f"связана с вехой {ms['slug']}",)
 
     if args.json:
@@ -306,6 +391,107 @@ def cmd_milestone(args):
     return 0
 
 
+def cmd_milestones(args):
+    """Массовая сверка вех портала с подрелизами планов (§11.7, §15.1–15.2).
+
+    --create      — создать отсутствующие вехи (дедлайн — «чистая» дата roadmap);
+    --sync-state  — статус вехи по выпуску подрелиза: выпущен → closed, иначе open;
+    --link        — привязать к вехам ВСЕ задачи подрелизов (issues из карты)."""
+    slug_repo = repo_slug(args.plans)
+    if not slug_repo:
+        print("Ошибка: не определён репозиторий (-R).", file=sys.stderr)
+        return 2
+    subs = plans_subreleases(args.plans)
+    data = load_map(args.plans)
+    data["repo"] = data.get("repo") or slug_repo
+    created = state_n = linked_n = 0
+    rows = []
+
+    if args.create:
+        for ver, sub in subs.items():
+            if data["milestones"].get(ver, {}).get("slug"):
+                continue
+            title = f"Релиз v{ver}"
+            slug = "v" + ver.replace(".", "-")
+            create = ["milestone", "create", "-R", slug_repo, "--name", title,
+                      "--slug", slug, "--silent"]
+            deadline = sub["deadline"]
+            ok, err = src_ok(create + (["--deadline", deadline] if deadline else []),
+                             args.plans)
+            if not ok and deadline and "deadline" in err.lower():
+                # часть версий src не поддерживает --deadline — дедлайн остаётся
+                # в карте (plans/sc-map.json) и в roadmap линии (§15.2)
+                ok, err = src_ok(create, args.plans)
+            if not ok and "already exist" not in err.lower():
+                print(f"Ошибка создания вехи {ver}: {err}", file=sys.stderr)
+                continue
+            data["milestones"][ver] = {"slug": slug, "title": title,
+                                       "deadline": deadline, "tasks": []}
+            created += 1
+            rows.append((ver, slug, "создана" + (f" (дедлайн {deadline})" if deadline else "")))
+
+    if args.sync_state:
+        ok_l, lst = src_ok(["milestone", "list", "-R", slug_repo, "--json"],
+                           args.plans)
+        portal = {}
+        if ok_l:
+            try:
+                for m in json.loads(lst):
+                    if m.get("slug"):
+                        portal[m["slug"]] = m.get("status") or "open"
+            except ValueError:
+                portal = {}
+        for ver in sorted_versions(data["milestones"]):
+            ms = data["milestones"][ver]
+            sub = subs.get(ver) or {}
+            want = "closed" if sub.get("released") else "open"
+            cur = portal.get(ms.get("slug", ""))
+            if cur and cur != want:
+                ok_u, err = src_ok(["milestone", "update", ms["slug"], "-R",
+                                    slug_repo, "--status", want, "--silent"],
+                                   args.plans)
+                if not ok_u:
+                    print(f"Ошибка смены статуса вехи {ms['slug']}: {err}",
+                          file=sys.stderr)
+                    continue
+                state_n += 1
+                ms["state"] = want
+                rows.append((ver, ms["slug"], f"веха: {cur} → {want}"))
+            else:
+                ms["state"] = cur or want
+
+    if args.link:
+        for ver in sorted_versions(data["milestones"]):
+            ms = data["milestones"][ver]
+            for tid in (subs.get(ver) or {}).get("tasks", []):
+                entry = data["tasks"].get(tid)
+                if not entry or tid in ms.get("tasks", []):
+                    continue
+                ok_m, err = src_ok(["issue", "edit", entry["issue"], "-R",
+                                    slug_repo, "--milestone", ms["slug"],
+                                    "--silent"], args.plans)
+                if not ok_m:
+                    print(f"Ошибка привязки {tid} к вехе {ms['slug']}: {err}",
+                          file=sys.stderr)
+                    continue
+                ms.setdefault("tasks", []).append(tid)
+                linked_n += 1
+                rows.append((ver, ms["slug"], f"привязана задача {tid}"))
+
+    save_map(args.plans, data)
+    if args.json:
+        print(json.dumps({"repo": slug_repo, "created": created,
+                          "state_synced": state_n, "linked": linked_n,
+                          "rows": [list(r) for r in rows]},
+                         ensure_ascii=False, indent=2))
+    else:
+        for ver, slug, note in rows:
+            print(f"{ver:<8} {slug:<10} {note}")
+        print(f"\nИтого: вех создано {created}, статусов изменено {state_n}, "
+              f"задач привязано {linked_n} (карта: {MAP_NAME}).")
+    return 0
+
+
 def cmd_release(args):
     slug_repo = repo_slug(args.plans)
     if not slug_repo:
@@ -335,6 +521,7 @@ def cmd_release(args):
     if not ok:
         print(f"Ошибка создания релиза: {out}", file=sys.stderr)
         return 1
+    # замечание: тег должен быть запушен на origin ДО этой команды
     data = load_map(args.plans)
     data["releases"][tag] = {
         "title": f"Релиз {args.podreliz}", "created": date.today().isoformat(),
@@ -346,6 +533,96 @@ def cmd_release(args):
     return 0
 
 
+def cmd_releases(args):
+    """Достройка релизов портала по выпущенным подрелизам планов (§11.7, §15.2).
+
+    Источник — планы: подрелиз с датой выпуска («Выпуск:» в patch-plan или
+    «… (тег vX.Y.Z)» в roadmap) должен иметь релиз портала по тегу v<версия>.
+    Идемпотентно: существующие (карта/портал) — пропускаются, записи портала
+    без карты — заносятся в карту; выпущенный без тега — проблема (release-ship
+    неполон: release_ship.py plans X.Y.Z --tag)."""
+    slug_repo = repo_slug(args.plans)
+    if not slug_repo:
+        print("Ошибка: не определён репозиторий (-R).", file=sys.stderr)
+        return 2
+    subs = plans_subreleases(args.plans)
+    data = load_map(args.plans)
+    data["repo"] = data.get("repo") or slug_repo
+
+    tags, portal_rels = set(), set()
+    ok_t, tags_out = src_ok(["repo", "list-tags", "-R", slug_repo, "--json"],
+                            args.plans)
+    if ok_t:
+        try:
+            tags = {t.get("name") for t in json.loads(tags_out) if t.get("name")}
+        except ValueError:
+            tags = set()
+    ok_r, rels_out = src_ok(["release", "list", "-R", slug_repo, "--json"],
+                            args.plans)
+    if ok_r:
+        try:
+            for r in json.loads(rels_out):
+                tag_name = r.get("tag") or r.get("tag_name") or r.get("name")
+                if tag_name:
+                    portal_rels.add(tag_name)
+        except ValueError:
+            portal_rels = set()
+
+    created = healed = problems = 0
+    rows = []
+    for ver, sub in subs.items():
+        if not sub.get("released"):
+            continue
+        tag = f"v{ver}"
+        if tags and tag not in tags:
+            rows.append((tag, "ВЫПУЩЕН В ПЛАНАХ, тега нет на портале — "
+                              "release-ship неполон (--tag)"))
+            problems += 1
+            continue
+        if tag in data["releases"] or tag in portal_rels:
+            if tag in portal_rels and tag not in data["releases"]:
+                data["releases"][tag] = {"title": f"Релиз {ver}",
+                                         "created": date.today().isoformat(),
+                                         "notes": ""}
+                healed += 1
+                rows.append((tag, "записан в карту (был на портале без карты)"))
+            continue
+        notes = None
+        cand = Path(args.plans) / f"{ver}-release-notes.md"
+        if cand.is_file():
+            notes = str(cand)
+        create = ["release", "create", "-R", slug_repo, "--tag", tag,
+                  "--title", f"Релиз {ver}"]
+        if notes:
+            create += ["--release-notes", Path(notes).read_text(encoding="utf-8")]
+        if not args.draft:
+            create += ["--publish"]
+        ok, out = src_ok(create, args.plans)
+        if not ok:
+            print(f"Ошибка создания релиза {tag}: {out}", file=sys.stderr)
+            problems += 1
+            continue
+        data["releases"][tag] = {"title": f"Релиз {ver}",
+                                 "created": date.today().isoformat(),
+                                 "notes": notes or ""}
+        created += 1
+        rows.append((tag, "создан (зеркало планов §11.7/§15.2)"
+                          + (f", notes: {notes}" if notes else "")))
+
+    save_map(args.plans, data)
+    if args.json:
+        print(json.dumps({"repo": slug_repo, "created": created,
+                          "healed": healed, "problems": problems,
+                          "rows": [list(r) for r in rows]},
+                         ensure_ascii=False, indent=2))
+    else:
+        for tag, note in rows:
+            print(f"{tag:<10} {note}")
+        print(f"\nИтого: релизов создано {created}, в карту занесено {healed}, "
+              f"проблем {problems} (карта: {MAP_NAME}).")
+    return 0 if not problems else 1
+
+
 def cmd_check(args):
     tasks = pl.collect_tasks(args.plans)
     data = load_map(args.plans)
@@ -355,6 +632,8 @@ def cmd_check(args):
         entry = data["tasks"].get(tid)
         if entry:
             mapped += 1
+        elif task_status(tasks[tid]) == pl.STATUS_TRANSFERRED:
+            pass  # перенесённая задача — issue следует за преемником (4.6.3.b2)
         else:
             problems.append(f"задача {tid} — без issue на портале (sc_sync.py issues --create)")
     for tid, entry in data["tasks"].items():
@@ -366,6 +645,40 @@ def cmd_check(args):
         orphans = [tid for tid in linked if tid not in tasks]
         if orphans:
             problems.append(f"веха {ms.get('slug')} содержит закрытые задачи: {', '.join(orphans)}")
+
+    # Сверка вех и релизов с подрелизами планов (§11.7: планы — источник)
+    subs = plans_subreleases(args.plans)
+    for ver, sub in subs.items():
+        if sub["released"] and f"v{ver}" not in data["releases"]:
+            problems.append(f"подрелиз {ver} выпущен ({sub['released']}), релиза нет "
+                            f"в зеркале (sc_sync.py releases)")
+        if ver not in data["milestones"]:
+            problems.append(f"подрелиз {ver} — вехи нет в зеркале "
+                            f"(sc_sync.py milestones --create)")
+    for tag in data["releases"]:
+        ver = tag[1:] if tag.startswith("v") else tag
+        if ver in subs and not subs[ver]["released"]:
+            problems.append(f"релиз {tag} есть в зеркале, но подрелиз {ver} "
+                            f"не помечен выпущенным в планах (patch-plan/roadmap)")
+    for ver in sorted_versions(data["milestones"]):
+        ms = data["milestones"][ver]
+        sub = subs.get(ver) or {}
+        if sub.get("released") and ms.get("state") != "closed":
+            problems.append(f"веха {ms.get('slug')}: подрелиз {ver} выпущен — "
+                            f"веху следует закрыть (sc_sync.py milestones --sync-state)")
+        linked_now = set(ms.get("tasks", []))
+        missing = []
+        for tid in sub.get("tasks", []):
+            if tid in linked_now:
+                continue
+            si = pl.column_index(tasks[tid]["header"], "статус")
+            cell = tasks[tid]["cells"][si] if si is not None else ""
+            if pl.TRANSFER_MARK in cell:
+                continue  # ⏳-запись о переносе — веха у преемника (4.6.3.b2)
+            missing.append(tid)
+        if missing:
+            problems.append(f"веха {ms.get('slug')}: не привязаны задачи: "
+                            f"{', '.join(missing)} (sc_sync.py milestones --link)")
     if problems:
         print(f"Зеркало SourceCraft: проблем — {len(problems)}")
         for p in problems:
@@ -403,6 +716,23 @@ def main(argv=None):
     p.add_argument("--deadline", default=None, help="ГГГГ-ММ-ДД")
     p.add_argument("--title", default=None)
     p.set_defaults(func=cmd_milestone)
+
+    p = sub.add_parser("milestones",
+                       help="массовая сверка вех с подрелизами планов (--create/--sync-state/--link)")
+    p.add_argument("--create", action="store_true",
+                   help="создать отсутствующие вехи (дедлайн — «чистая» дата roadmap)")
+    p.add_argument("--sync-state", action="store_true",
+                   help="статус вехи по выпуску подрелиза: выпущен → closed, иначе open")
+    p.add_argument("--link", action="store_true",
+                   help="привязать к вехам все задачи подрелизов (issues из карты)")
+    p.add_argument("--json", action="store_true", help="машинночитаемый вывод")
+    p.set_defaults(func=cmd_milestones)
+
+    p = sub.add_parser("releases",
+                       help="достройка релизов портала по тегам выпущенных подрелизов")
+    p.add_argument("--draft", action="store_true", help="создавать черновики (без --publish)")
+    p.add_argument("--json", action="store_true", help="машинночитаемый вывод")
+    p.set_defaults(func=cmd_releases)
 
     p = sub.add_parser("release", help="релиз портала по тегу vX.Y.Z")
     p.add_argument("podreliz")

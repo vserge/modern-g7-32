@@ -11,6 +11,8 @@
 - колонка «зависит от» — формализованный граф зависимостей (v3.3).
 """
 
+import fnmatch
+import json
 import re
 from pathlib import Path
 from typing import NamedTuple
@@ -39,11 +41,13 @@ def is_task_id(value: str) -> bool:
 
 # --- Статусы (§3) -----------------------------------------------------------
 
+STATUS_PLANNED = "📋"       # план — не начато
 STATUS_OPEN_QUESTION = "🔎"  # открытый вопрос
 STATUS_IN_PROGRESS = "🚧"    # в работе
 STATUS_TRANSFERRED = "⏳"    # перенесено в следующий подрелиз
 STATUS_DONE = "✅"           # закрыто
-STATUSES = (STATUS_OPEN_QUESTION, STATUS_IN_PROGRESS, STATUS_TRANSFERRED, STATUS_DONE)
+# Порядок — жизненный цикл задачи §3.1: 📋 → 🔎 → 🚧 → (⏳) → ✅.
+STATUSES = (STATUS_PLANNED, STATUS_OPEN_QUESTION, STATUS_IN_PROGRESS, STATUS_TRANSFERRED, STATUS_DONE)
 
 # --- Разметка таблиц и планов ------------------------------------------------
 
@@ -160,14 +164,28 @@ def parse_podreliz_headings(text: str):
     return result
 
 
-def collect_tasks(plans_dir: Path):
+def collect_tasks(plans_dir, include_frozen=False):
     """Все задачи планов: {id: {path, line, header, cells, podreliz}}.
 
     `podreliz` — секция (заголовок «Подрелиз …»), в которой находится строка;
     для задач эпика (E<n>.<k>) это единственный источник подрелиза (§9.6, v4.0).
+    В многолинейной раскладке §5 для задач эпик-планов (файлы без секций
+    подрелиза) — None.
+
+    Замороженные (§11.4): каталоги `archive/` и файлы из реестра исключений
+    plans/convention/exclusions.json — **вне сбора** (исторические таблицы,
+    не живой бэклог); include_frozen=True возвращает их. Единый слой данных
+    для гейта и инструментов (§11.4).
     """
+    plans_dir = Path(plans_dir)
     tasks = {}
+    patterns, _ = exclusion_patterns(plans_dir)
     for path in iter_markdown_files(plans_dir):
+        if not include_frozen:
+            if "archive" in path.parts:
+                continue
+            if is_excluded(path.relative_to(plans_dir).as_posix(), patterns):
+                continue
         text = path.read_text(encoding="utf-8")
         headings = {ln: pid for ln, pid, _ in parse_podreliz_headings(text)}
         for table in parse_tables(text):
@@ -209,7 +227,96 @@ def status_primary(status_cell: str):
     return None
 
 
+STATUS_EMOJI_RE = re.compile(r"(🔎|📋|🔷|🚧|✅|🔶|❌|⏳)")
+
+
+def status_of(task: dict):
+    """Статус задачи для анализа: колонка «статус»; если её нет — ведущий
+    эмодзи-статус в ячейке «Задача» (раскладки, где статус вшит в текст:
+    эпик-планы §6.1, архивы §11.4 — напр. uims-portal). None — статус не
+    определён."""
+    idx = column_index(task["header"], "статус")
+    if idx is not None and idx < len(task["cells"]):
+        cell = task["cells"][idx].strip()
+        if status_primary(cell):
+            return cell
+    for cell in task["cells"][1:]:
+        m = STATUS_EMOJI_RE.match(cell.strip())
+        if m:
+            return m.group(1)
+    return None
+
+
 def clean_status(status_cell: str):
     """Статус без пометки переноса: «🚧» остаётся, «⏳ ↪ 2.0.1» → None."""
     kept = [t for t in status_cell.split() if t in STATUSES and t != STATUS_TRANSFERRED]
     return " ".join(kept) or None
+
+
+# --- Реестр исключений (§11.4) ----------------------------------------------
+
+def exclusion_patterns(plans_dir, override=None):
+    """Паттерны реестра исключений план-гейта (§11.4).
+
+    По умолчанию — ``<plans>/convention/exclusions.json``; ``override`` —
+    файл реестра. Формат: ``{"exclusions": [{"pattern": …, "reason": …}]}``
+    (или массив строк/объектов). Возвращает ``(patterns, error)``: ошибка
+    разбора не поднимается — вызывающий сообщает предупреждение сам.
+    """
+    candidate = (Path(override) if override
+                 else Path(plans_dir) / "convention" / "exclusions.json")
+    if not candidate.is_file():
+        return [], None
+    try:
+        data = json.loads(candidate.read_text(encoding="utf-8"))
+    except (OSError, ValueError) as exc:
+        return [], f"реестр не разобран ({exc}) — исключения не применяются"
+    items = data.get("exclusions", data) if isinstance(data, dict) else data
+    patterns = []
+    for item in items or []:
+        if isinstance(item, str):
+            patterns.append(item)
+        elif isinstance(item, dict) and item.get("pattern"):
+            patterns.append(str(item["pattern"]))
+    return patterns, None
+
+
+def is_excluded(rel_posix: str, patterns):
+    """Файл исключён реестром §11.4 (семантика план-гейта plan_integrity)."""
+    if not patterns:
+        return False
+    return any(
+        fnmatch.fnmatch(rel_posix, p) or fnmatch.fnmatch(f"plans/{rel_posix}", p)
+        for p in patterns
+    )
+
+
+# --- Сортировка ID -----------------------------------------------------------
+
+def seg_key(seg: str):
+    """Ключ сегмента ID для сравнимой сортировки.
+
+    Число → ``(0, "", n, "")``; серия с буквой (``p0``/``u3a``/``b1``) →
+    ``(1, буквы, число, суффикс)``; прочее → ``(2, текст, 0, "")``. Даёт
+    однотипные кортежи, поэтому легаси-ID с нечисловыми сегментами
+    (§2.3/§9.6: ``2.7.3.b1``, ``etap-5``) не роняют сортировку смешением
+    ``str`` и ``int``.
+    """
+    m = re.match(r"^\d+$", seg)
+    if m:
+        return (0, "", int(seg), "")
+    m = re.match(r"^([A-Za-z]*)(\d+)([A-Za-z]*)$", seg)
+    if m:
+        return (1, m.group(1), int(m.group(2)), m.group(3))
+    return (2, seg, 0, "")
+
+
+def task_sort_key(task_id: str):
+    """Канонический порядок ID: задачи эпиков ``E<n>.<k>`` — первыми, затем
+    числовые и легаси-ID (``<подрелиз>.<n>``, багфикс-серии ``<X.Y.Z>.<b|v><n>``).
+    Сегменты нормализуются :func:`seg_key` — сортировка не падает на
+    нечисловых сегментах (§2.3/§9.6)."""
+    m = re.match(r"^E(\d+)\.(\d+)$", task_id, re.IGNORECASE)
+    if m:
+        return ("E", int(m.group(1)), int(m.group(2)))
+    return ("N", *[seg_key(x) for x in task_id.split(".")])
