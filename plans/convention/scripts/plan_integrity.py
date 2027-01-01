@@ -163,6 +163,100 @@ def find_cycles(graph):
     return problems
 
 
+def requirement_checks(target: Path):
+    """Трассировка требований — plans/reqs.md (§11.4-расширение, E10.2).
+
+    Без reqs.md проверки отключены (потребители до принятия подхода).
+    Ошибки: REQ-ID задвоен; тег REQ-<n> в задаче без реестра (висячий);
+    REQ в 🚧/✅ без задач-реализаций. Предупреждения: 🔷-REQ без задач;
+    активный эпик (🚧/🔎 реестра roadmap) без REQ — покрытие (4.8.1.b1);
+    🚧-задача без файла приёмки в линиях с plans/acceptance/ (4.8.1.b1)."""
+    import re
+    problems, warnings = [], []
+    reqs_path = target / "reqs.md" if target.is_dir() else None
+    if not (reqs_path and reqs_path.is_file()):
+        return problems, warnings
+    req_re = re.compile(r"REQ-\d+")
+    registry = {}          # rid -> (line_no, status_cell)
+    text = reqs_path.read_text(encoding="utf-8")
+    for table in pl.parse_tables(text):
+        status_idx = pl.column_index(table.header_cells, "статус")
+        for line_no, cells in table.rows:
+            rid = cells[0].strip() if cells else ""
+            if req_re.fullmatch(rid):
+                status = cells[status_idx].strip() if status_idx is not None and status_idx < len(cells) else ""
+                if rid in registry:
+                    problems.append((reqs_path.name, line_no, "REQ-DUPLICATE",
+                                     f"{rid} повторно объявлен в реестре"))
+                registry[rid] = (line_no, status)
+    if not registry:
+        return problems, warnings
+    tasks = pl.collect_tasks(target)
+    referenced = {}
+    for tid, task in tasks.items():
+        name_idx = pl.column_index(task["header"], "задач")
+        name = task["cells"][name_idx] if name_idx is not None else ""
+        for rid in req_re.findall(name):
+            if rid not in registry:
+                problems.append((task["path"].name, task["line"], "REQ-DANGLING",
+                                 f"{tid}: тег {rid} отсутствует в reqs.md"))
+            referenced.setdefault(rid, []).append(tid)
+    for rid, (line_no, status) in registry.items():
+        if rid not in referenced and any(m in status for m in ("🚧", "✅")):
+            problems.append((reqs_path.name, line_no, "REQ-UNCOVERED",
+                             f"{rid} в статусе «{status}» без задач-реализаций"))
+        elif rid not in referenced and "🔷" in status:
+            warnings.append(f"{rid}: approved без задач-реализаций (покрытие, DoR §9.4)")
+
+    # Покрытие эпиков: активные (🚧/🔎) эпики реестра roadmap без REQ (4.8.1.b1)
+    covered_epics = {r.get("epic") for r in _req_rows(target)}
+    roadmap = target / "roadmap.md"
+    if roadmap.is_file():
+        for table in pl.parse_tables(roadmap.read_text(encoding="utf-8")):
+            headers = [h.strip().casefold() for h in table.header_cells]
+            if not headers or "эпик" not in headers or "id" not in headers:
+                continue
+            status_idx = pl.column_index(table.header_cells, "статус")
+            for _line_no, cells in table.rows:
+                eid = cells[0].strip() if cells else ""
+                if not re.fullmatch(r"E\d+", eid):
+                    continue
+                st = cells[status_idx].strip() if status_idx is not None and status_idx < len(cells) else ""
+                if any(m in st for m in ("🚧", "🔎")) and eid not in covered_epics:
+                    warnings.append(f"{eid}: активный эпик без требований в reqs.md "
+                                    f"(покрытие, DoR §9.4)")
+
+    # 🚧-задачи без файла приёмки — линии с принятым процессом (4.8.1.b1)
+    acc_dir = target / "acceptance"
+    if acc_dir.is_dir():
+        for tid, task in tasks.items():
+            si = pl.column_index(task["header"], "статус")
+            cell = task["cells"][si] if si is not None else ""
+            if "🚧" in cell and pl.TRANSFER_MARK not in cell:
+                if not (acc_dir / f"{tid}.md").is_file():
+                    warnings.append(f"{tid}: в 🚧 без файла приёмки "
+                                    f"plans/acceptance/{tid}.md (проверяемая постановка)")
+    return problems, warnings
+
+
+def _req_rows(target: Path):
+    """REQ-строки реестра (для покрытия эпиков)."""
+    import re
+    req_re = re.compile(r"REQ-\d+")
+    rows = []
+    p = target / "reqs.md"
+    if not p.is_file():
+        return rows
+    for table in pl.parse_tables(p.read_text(encoding="utf-8")):
+        epic_idx = pl.column_index(table.header_cells, "эпик")
+        for _line_no, cells in table.rows:
+            if cells and req_re.fullmatch(cells[0].strip()):
+                pad = (cells + [""] * 6)[:6]
+                rows.append({"id": pad[0].strip(),
+                             "epic": pad[4].strip() if epic_idx is None else cells[epic_idx].strip()})
+    return rows
+
+
 def main(argv=None):
     parser = argparse.ArgumentParser(
         description="План-гейт plan-table-integrity (canon scripts).")
@@ -186,6 +280,8 @@ def main(argv=None):
 
     problems, all_ids, graph, excluded_files, scanned_files = scan(target, patterns)
     problems += find_cycles(graph)
+    req_problems, req_warnings = requirement_checks(target)
+    problems += req_problems
     problems.sort(key=lambda p: (p[0], p[1]))
 
     if args.json:
@@ -230,6 +326,8 @@ def main(argv=None):
             print("Реестр исключений пуст — ни один файл не исключён.")
         else:
             print(f"Реестр исключений не найден (ожидался {target}/convention/exclusions.json).")
+    for w in req_warnings:
+        print(f"Предупреждение трассировки: {w}")
     return 1 if problems else 0
 
 

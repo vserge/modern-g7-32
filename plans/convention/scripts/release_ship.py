@@ -14,6 +14,8 @@
   REL-SCHEME         — версия не соответствует схеме версионирования линии (§15.6);
   REL-MONOTONIC      — версия не больше предыдущей (guard монотонности);
   REL-GATE           — план-гейт планов не пройден.
+  REL-HEADER         — шапка canon/convention.md («Версия канона») ≠ VERSION
+                       (4.8.0.3: отставание шапки — 4.7.2.b1)
 
 Выпуск (`--ship`): проставить дату выпуска в секцию подрелиза; требует нуля
 нарушений-блокеров. `--tag`: создать аннотированный тег `v<версия>` на HEAD
@@ -223,6 +225,37 @@ def run_checks(plans_dir, repo_root, podreliz, section, tasks, scheme, prev_vers
                              f"в VERSION {file_version}, выпускается {podreliz}"))
     else:
         warnings.append("VERSION не найден в корне репозитория")
+
+    # 4a. ЧТЗ актуальность — предупреждение (4.8.1.b2; отложенное E10.5, REQ-4)
+    reqs_md = plans_dir / "reqs.md"
+    if reqs_md.is_file():
+        spec = Path(__file__).resolve().parent / "spec_render.py"
+        epics = set()
+        for table in pl.parse_tables(reqs_md.read_text(encoding="utf-8")):
+            epic_idx = pl.column_index(table.header_cells, "эпик")
+            if epic_idx is None:
+                continue
+            for _ln, cells in table.rows:
+                if cells and len(cells) > epic_idx and cells[epic_idx].strip():
+                    epics.add(cells[epic_idx].strip())
+        for e in sorted(epics):
+            r = subprocess.run(
+                [sys.executable, str(spec), "--epic", e, "--plans", str(plans_dir), "--check"],
+                capture_output=True, text=True)
+            if r.returncode != 0:
+                warnings.append(
+                    f"REL-ЧТЗ-STALE ({e}): {r.stdout.strip() or 'не рендерился'} "
+                    f"— spec_render.py --epic {e}")
+
+    # 4b. Шапка канона = версия выпуска (4.8.0.3 — сопровождающее 4.7.2)
+    canon_conv = repo_root / "canon" / "convention.md"
+    if canon_conv.is_file():
+        hdr = re.search(r"Версия канона:\*\*\s*([0-9]+\.[0-9]+\.[0-9]+)",
+                        canon_conv.read_text(encoding="utf-8"))
+        if hdr and hdr.group(1) != podreliz:
+            findings.append(("REL-HEADER", "canon/convention.md",
+                             f"шапка «Версия канона» {hdr.group(1)} ≠ "
+                             f"выпускается {podreliz}"))
 
     # 5. Схема и монотонность (§15.6)
     scheme_info = {"scheme": scheme}

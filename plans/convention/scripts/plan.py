@@ -199,7 +199,42 @@ def cmd_status(args):
     if pl.TRANSFER_MARK in current and not args.force:
         fail(f"задача {args.id} помечена переносом («{current}»); "
              f"используйте plan.py transfer или --force")
+    acc_dir = Path(args.plans) / "acceptance"
+    acc_file = acc_dir / f"{args.id}.md"
+
+    def acceptance_or_fail():
+        # Проверяемая постановка (4.9.0, E11.3): при принятом процессе
+        # (есть каталог plans/acceptance/) переход в 🚧 требует файла приёмки.
+        if not acc_dir.is_dir() or acc_file.is_file():
+            return
+        fail(f"нет файла приёмки plans/acceptance/{args.id}.md — проверяемая "
+             f"постановка: критерии приёмки (A1…) согласуйте с владельцем до 🚧 "
+             f"(шаблон templates/acceptance.md)")
+
+    def acceptance_quality_or_fail():
+        if not acc_file.is_file():
+            return
+        txt = acc_file.read_text(encoding="utf-8")
+        if "Критерии приёмки" not in txt or "Согласование" not in txt                 or not re.search(r"\bA\d+\b", txt):
+            fail(f"файл приёмки {acc_file} неполный: нужны секции "
+                 f"«Критерии приёмки» (A1…), «Согласование»")
+
+    def report_covers_criteria_or_fail():
+        # 🚧 → ✅: отчёт должен содержать «Проверку» по каждому критерию (A-n).
+        if not acc_file.is_file():
+            return  # легаси-задача (без приёмки) — не блокируется
+        rep = Path(args.plans) / "status" / f"{args.id}.md"
+        rtxt = rep.read_text(encoding="utf-8") if rep.is_file() else ""
+        accs = sorted(set(re.findall(r"\bA\d+\b",
+                                     acc_file.read_text(encoding="utf-8"))))
+        if "Проверка" not in rtxt or any(a not in rtxt for a in accs):
+            fail(f"в отчёте plans/status/{args.id}.md нет секции «Проверка» "
+                 f"с результатами по критериям приёмки ({' '.join(accs)}) "
+                 f"— проверяемая постановка (4.9.0, E11.3)")
+
     if args.status == pl.STATUS_IN_PROGRESS:
+        acceptance_or_fail()
+        acceptance_quality_or_fail()
         # DoR-lite (направление 8): зависимости должны быть закрыты до 🚧.
         for ref in pl.task_deps(task):
             dep = tasks.get(ref)
@@ -211,6 +246,8 @@ def cmd_status(args):
                 print(f"DoR-lite ⚠ зависимость {ref} не закрыта "
                       f"({dep_status or 'нет в планах'}) — постановка и критерий "
                       f"задачи проверяемы агентом Plan")
+    if args.status == pl.STATUS_DONE:
+        report_covers_criteria_or_fail()
     task["cells"][idx] = args.status
     if args.status == pl.STATUS_DONE:
         rep = pl.column_index(task["header"], "отч")
